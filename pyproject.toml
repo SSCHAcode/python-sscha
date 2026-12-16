@@ -4,7 +4,7 @@ build-backend = "mesonpy"
 
 [project]
 name = "python-sscha"
-version = "1.6.1"
+version = "1.7.0"
 description = "Python implementation of the sscha code"
 authors = [{name = "Lorenzo Monacelli"}] # Put here email
 readme = "README.md"
@@ -14,7 +14,7 @@ dependencies = [
     "numpy",
     "ase",
     "scipy",
-    "cellconstructor",
+    "cellconstructor>=1.7,<1.8",
     "spglib",
     "matplotlib",
     # mpi4py y pypar are optional and are handled at runtime/configuration

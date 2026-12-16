@@ -233,12 +233,6 @@ class Ensemble:
         self.mode_band_0 = None
         self.mode_iq_current = None
         self.mode_band_current = None
-        # Codex audit fix (2026-07-24): track which representation was refreshed by the latest importance
-        # sampling update. Q-space consumers use this to avoid mixing a fresh
-        # real-space force cache with a stale Fourier cache (or vice versa).
-        # Direct __dict__ writes in the update methods also keep old pickles,
-        # whose fixed-attribute list lacks this new field, usable.
-        self._last_weight_update_fourier = False
 
         self.sscha_energies = []
         self.sscha_forces = []
@@ -548,11 +542,8 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
                 self.r_lat
             )
 
-            # These should be in Ry/A to be consistent with the units
-            self.sscha_forces_qspace = -julia.Main.multiply_matrix_vector_fourier(
-                dynq,
-                self.u_disps_qspace * CC.Units.A_TO_BOHR,
-                ) * CC.Units.A_TO_BOHR
+            self.sscha_forces_qspace = self._sscha_forces_qspace(
+                self.current_dyn, self.u_disps_qspace)
 
             self.sscha_energies[:] = -julia.Main.multiply_vector_vector_fourier(
                 self.sscha_forces_qspace / CC.Units.A_TO_BOHR,
@@ -582,70 +573,146 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
         if self.fourier_gradient:
             self.init_q_opposite()
 
-        # The caches have been rebuilt from scratch: force the q-space
-        # consumers (QSpaceLanczos) to re-derive them from the real-space
-        # arrays rather than trusting a stale provenance marker.
-        self.__dict__["_last_weight_update_fourier"] = False
 
-
-    def _refresh_qspace_caches_from_real_space(self):
-        """Deprecated private alias of refresh_qspace_caches_from_real_space."""
-        return self.refresh_qspace_caches_from_real_space()
-
-    def refresh_qspace_caches_from_real_space(self):
+    def refresh_qspace_caches(self):
         """
-        Rebuild u_disps_qspace, forces_qspace and sscha_forces_qspace by
-        Fourier transforming the current real-space arrays.
+        Make the Fourier caches describe the current dynamical matrix.
 
-        After a real-space update_weights(new_dyn), u_disps and sscha_forces
-        are coherent with current_dyn (including relaxed centroids), so their
-        Fourier transform is the coherent q-space cache. Unlike init(), this
-        method does not touch rho, sscha_energies, u_disps, u_disps_original
-        or the real-space sscha_forces.
+        The real-space update_weights changes u_disps, sscha_forces and rho;
+        update_weights_fourier changes u_disps_qspace, sscha_forces_qspace and
+        rho. This method rebuilds the two reweighting-dependent Fourier fields
+        for current_dyn, whichever update was used last:
 
-        On return the caches are coherent with the current real-space state,
-        so this method raises the coherence marker itself. Callers must not
-        set it from the outside: _last_weight_update_fourier is written
-        through __dict__ because it predates __total_attributes__ and has to
-        keep loading from older pickles, and reaching into another package's
-        private state to flip it is exactly what this method exists to avoid.
-        The marker name is historical: it means "the q-space caches are
-        coherent with the current real-space arrays", which is what both
-        update_weights_fourier and this method establish.
+        * u_disps_qspace: u_disps_original_qspace shifted at Gamma by the
+          centroid change dyn_0 -> current_dyn (see update_displacements);
+        * sscha_forces_qspace: -D(q) u(q) of current_dyn, in Ry/Angstrom.
+
+        Both are built from u_disps_original_qspace and the dynamical matrix,
+        which no reweighting changes, so no Fourier transform is repeated:
+        the cost is O(N n_q (3 nat)^2). rho, sscha_energies, forces_qspace
+        and all the real-space arrays are left untouched.
+
+        The real-space update_weights calls this automatically when the
+        Fourier caches are in use, so it is only needed if the ensemble state
+        was changed by hand.
         """
-        if not __JULIA_EXT__:
-            raise ImportError("The julia extension is required to refresh the q-space caches.")
+        if self.u_disps_original_qspace is None or self.forces_qspace is None \
+                or np.shape(self.u_disps_original_qspace)[0] != self.N:
+            raise ValueError(
+                "refresh_qspace_caches: the Fourier caches are missing or do "
+                "not match the number of configurations. Call init() with "
+                "fourier_gradient = True first.")
+        self._check_fourier_geometry(self.current_dyn, "refresh_qspace_caches")
+        self.update_displacements(self.current_dyn.structure)
+        self.sscha_forces_qspace = self._sscha_forces_qspace(
+            self.current_dyn, self.u_disps_qspace)
 
-        nat_sc = self.supercell_structure.N_atoms
-        self.u_disps_qspace = julia.Main.vector_r2q(
-            self.u_disps,
-            self.q_grid,
-            self.itau,
-            self.r_lat,
-        )
-        self.forces_qspace = julia.Main.vector_r2q(
-            self.forces.reshape((self.N, 3 * nat_sc)),
-            self.q_grid,
-            self.itau,
-            self.r_lat,
-        )
-        self.sscha_forces_qspace = julia.Main.vector_r2q(
-            np.reshape(self.sscha_forces, (self.N, 3 * nat_sc)),
-            self.q_grid,
-            self.itau,
-            self.r_lat,
-        )
-        # The dyn_0 baseline never changes after generation/load.
-        self.u_disps_original_qspace = julia.Main.vector_r2q(
-            self.u_disps_original,
-            self.q_grid,
-            self.itau,
-            self.r_lat,
-        )
-        if self.q_opposite_index is None:
-            self.init_q_opposite()
+    def _sscha_forces_qspace(self, dyn, u_disps_qspace):
+        """
+        Harmonic SSCHA forces in q space, -D(q) u(q), in Ry/Angstrom.
 
-        self.__dict__["_last_weight_update_fourier"] = True
+        u_disps_qspace is in Angstrom, (N, 3 nat, n_q), on the q grid of dyn_0.
+        """
+        nat = dyn.structure.N_atoms
+        nq = len(dyn.q_tot)
+        dynq = np.zeros((3*nat, 3*nat, nq), dtype = np.complex128, order = "F")
+        for iq in range(nq):
+            dynq[:, :, iq] = dyn.dynmats[iq]
+        # Ry/bohr^2 * A -> Ry/A: both unit factors are applied to the result,
+        # so no scaled (N, 3 nat, n_q) copy of u is made.
+        return julia.Main.multiply_matrix_vector_fourier(dynq, u_disps_qspace) \
+            * (-CC.Units.A_TO_BOHR**2)
+
+    def _check_fourier_geometry(self, dyn, caller):
+        """
+        Raise if dyn cannot be used with the Fourier caches.
+
+        The Fourier path contracts dyn.dynmats[i] with u_disps_qspace[:, :, i]
+        index by index, so the q points must be those of dyn_0 in the same
+        order; and q_grid / r_lat are fixed at generation, so the unit cell
+        must be unchanged.
+        """
+        if len(dyn.q_tot) != len(self.dyn_0.q_tot) or \
+           not np.allclose(np.array(dyn.q_tot),
+                           np.array(self.dyn_0.q_tot), atol=1e-6, rtol=0):
+            raise ValueError(
+                "{}: the q points of the new dynamical matrix differ (in "
+                "values or ordering) from those of the generating dyn. The "
+                "Fourier path contracts the two index by index, which would "
+                "silently mix different q points. Reorder the new dyn to match "
+                "dyn_0.q_tot (beware: AdjustQStar can change the "
+                "ordering).".format(caller))
+        if not np.allclose(dyn.structure.unit_cell,
+                           self.dyn_0.structure.unit_cell, atol=1e-8, rtol=0):
+            raise ValueError(
+                "{}: the unit cell of the new dynamical matrix differs from "
+                "the generating one. Variable-cell reweighting is not "
+                "supported on the Fourier path (r_lat and q_grid are fixed at "
+                "generation, and the Gamma-only displacement shift assumes an "
+                "unchanged lattice). Use the real-space update_weights "
+                "instead.".format(caller))
+
+    def _fourier_caches_refreshable(self):
+        """True if refresh_qspace_caches can run on the current state."""
+        if not self.fourier_gradient:
+            return False
+        if self.u_disps_original_qspace is None or self.forces_qspace is None \
+                or np.shape(self.u_disps_original_qspace)[0] != self.N \
+                or np.linalg.norm(self.q_grid[0]) > 1e-8:
+            return False
+        try:
+            self._check_fourier_geometry(self.current_dyn, "")
+        except ValueError:
+            return False
+        return True
+
+    def _is_qspace_light(self):
+        """True for an ensemble built with qspace_light=True (False for old
+        pickles, which predate the flag)."""
+        return self.__dict__.get("qspace_light", False)
+
+    def _diagonalize_supercell(self, dyn, timer=None):
+        """
+        Supercell diagonalization in the representation this ensemble keeps.
+
+        Returns (w, pols, mode_iq, mode_band, w_q, pols_q). In qspace_light
+        mode pols is None (the dense (3N,3N) matrix is never built) and
+        mode_iq / mode_band map each sorted supercell mode to its (iq, band);
+        otherwise those two are None.
+        """
+        if self._is_qspace_light():
+            kwargs = {"q_only": True}
+        else:
+            kwargs = {"return_qmodes": True}
+        if timer:
+            out = timer.execute_timed_function(dyn.DiagonalizeSupercell, **kwargs)
+        else:
+            out = dyn.DiagonalizeSupercell(**kwargs)
+        if self._is_qspace_light():
+            w, mode_iq, mode_band, w_q, pols_q = out
+            return w, None, mode_iq, mode_band, w_q, pols_q
+        w, pols, w_q, pols_q = out
+        return w, pols, None, None, w_q, pols_q
+
+    def _get_asr_modes(self, super_struct, dyn, pols, pols_q, mode_iq, mode_band):
+        """
+        Translational (ASR) mask of the sorted supercell modes of dyn.
+
+        Uses the dense polarization vectors when they exist. In qspace_light
+        mode the mask comes from the Gamma block of pols_q, except for 1D or
+        molecular systems (one_dim_axis set), whose rotational modes need the
+        full supercell: there the dense vectors are built transiently.
+        """
+        if pols is not None:
+            return super_struct.get_asr_modes(pols)
+        if super_struct.one_dim_axis is not None:
+            return super_struct.get_asr_modes(
+                dyn.DiagonalizeSupercell(return_qmodes=True)[1])
+        if mode_iq is None:
+            # Maps missing (the light flag was set on an existing object):
+            # recompute them, the q_only diagonalization is cheap.
+            _, _, mode_iq, mode_band, _, pols_q = self._diagonalize_supercell(dyn)
+        return self._get_asr_modes_gamma(pols_q, mode_iq, mode_band, dyn)
 
 
     def load(self, data_dir, population, N, verbose = False, load_displacements = True, raise_error_on_not_found = False, load_noncomputed_ensemble = False, skip_extra_rows = False,
@@ -1422,20 +1489,11 @@ Error, the following stress files are missing from the ensemble:
                 self.itau,
                 self.r_lat
             )
-            # Get the dynamical matrix in the fourier format
-            nat = self.dyn_0.structure.N_atoms
-            nq = self.q_grid.shape[0]
-            dynq = np.zeros((3*nat, 3*nat, nq), dtype = np.complex128, order = "F")
-            for iq in range(nq):
-                dynq[:, :, iq] = self.current_dyn.dynmats[iq]
-
             self.u_disps_original_qspace = self.u_disps_qspace.copy()
             self.forces_qspace = np.zeros_like(self.u_disps_qspace)
             # Forces in Ry/A and energies in Ry (as in init and update_weights_fourier)
-            self.sscha_forces_qspace = - julia.Main.multiply_matrix_vector_fourier(
-                dynq,
-                self.u_disps_original_qspace * CC.Units.A_TO_BOHR,
-            ) / CC.Units.BOHR_TO_ANGSTROM
+            self.sscha_forces_qspace = self._sscha_forces_qspace(
+                self.current_dyn, self.u_disps_original_qspace)
             self.sscha_energies[:] = -julia.Main.multiply_vector_vector_fourier(
                 self.sscha_forces_qspace / CC.Units.A_TO_BOHR,
                 self.u_disps_original_qspace * CC.Units.A_TO_BOHR
@@ -1445,9 +1503,6 @@ Error, the following stress files are missing from the ensemble:
         self.rho = np.ones(self.N, dtype = np.float64)
         self.current_dyn = self.dyn_0.Copy()
         self.current_T = self.T0
-        # Freshly (re)generated ensemble: no reweight has happened yet, so
-        # the q-space caches must be re-derived by their consumers.
-        self.__dict__["_last_weight_update_fourier"] = False
 
         # Setup that both forces and stresses are not computed
         self.stress_computed = np.zeros(self.N, dtype = bool)
@@ -1814,36 +1869,7 @@ Error, the following stress files are missing from the ensemble:
                 The new temperature.
         """
 
-        # Mark the caches as dirty until this update completes: if an
-        # exception interrupts the method halfway, consumers (QSpaceLanczos)
-        # must re-derive the q-space caches instead of trusting the marker.
-        self.__dict__["_last_weight_update_fourier"] = False
-
-        # Fail fast on two silent-corruption scenarios. The fourier update
-        # contracts dynq[:, :, i] with u_disps_qspace[:, :, i] index by
-        # index, so the q ordering of the new dyn MUST match the generating
-        # one; and r_lat/q_grid are never rebuilt, so the lattice must be
-        # unchanged.
-        if len(new_dynamical_matrix.q_tot) != len(self.dyn_0.q_tot) or \
-           not np.allclose(np.array(new_dynamical_matrix.q_tot),
-                           np.array(self.dyn_0.q_tot), atol=1e-6, rtol=0):
-            raise ValueError(
-                "update_weights_fourier: the q points of the new dynamical "
-                "matrix differ (in values or ordering) from those of the "
-                "generating dyn. The Fourier reweighting contracts the two "
-                "index by index, which would silently mix different q "
-                "points. Reorder the new dyn to match dyn_0.q_tot (beware: "
-                "AdjustQStar can change the ordering).")
-        if not np.allclose(new_dynamical_matrix.structure.unit_cell,
-                           self.dyn_0.structure.unit_cell,
-                           atol=1e-8, rtol=0):
-            raise ValueError(
-                "update_weights_fourier: the unit cell of the new dynamical "
-                "matrix differs from the generating one. Variable-cell "
-                "reweighting is not supported on the Fourier path (r_lat "
-                "and q_grid are fixed at generation, and the Gamma-only "
-                "displacement shift assumes an unchanged lattice). Use the "
-                "real-space update_weights instead.")
+        self._check_fourier_geometry(new_dynamical_matrix, "update_weights_fourier")
 
         self.current_T = newT
 
@@ -1882,70 +1908,33 @@ Error, the following stress files are missing from the ensemble:
         u_disp_fourier_old = self.u_disps_original_qspace
 
         if changed_dyn:
-            if self.__dict__.get("qspace_light", False):
-                # Light mode: q_only diag, no (3N,3N) supercell pols ever.
-                # The sorted-mode -> (iq, band) maps are refreshed together
-                # with the dyn they describe, so the ASR masks below are
-                # always coherent.
-                if timer:
-                    w_new, mode_iq_n, mode_band_n, wqn, polsqn = timer.execute_timed_function(new_dynamical_matrix.DiagonalizeSupercell, q_only=True)
-                else:
-                    w_new, mode_iq_n, mode_band_n, wqn, polsqn = new_dynamical_matrix.DiagonalizeSupercell(q_only=True)
-                self.current_w = w_new.copy()
-                self.mode_iq_current = mode_iq_n.copy()
-                self.mode_band_current = mode_band_n.copy()
-                self.w_q_current = wqn.copy()
-                self.pols_q_current = polsqn.copy()
-            else:
-                if timer:
-                    w_new, pols, wqn, polsqn = timer.execute_timed_function(new_dynamical_matrix.DiagonalizeSupercell, return_qmodes=True)
-                else:
-                    w_new, pols, wqn, polsqn = new_dynamical_matrix.DiagonalizeSupercell(return_qmodes=True)#new_super_dyn.DyagDinQ(0)
-                self.current_w = w_new.copy()
-                self.current_pols = pols.copy()
-                self.w_q_current = wqn.copy()
-                self.pols_q_current = polsqn.copy()
+            w_new, pols, mode_iq_n, mode_band_n, wqn, polsqn = \
+                self._diagonalize_supercell(new_dynamical_matrix, timer)
+            self.current_w = w_new.copy()
+            self.current_pols = None if pols is None else pols.copy()
+            if self._is_qspace_light():
+                # (only light ensembles have these: old pickles do not)
+                self.mode_iq_current = mode_iq_n
+                self.mode_band_current = mode_band_n
+            self.w_q_current = wqn.copy()
+            self.pols_q_current = polsqn.copy()
         else:
             w_new = self.current_w.copy()
-            if self.__dict__.get("qspace_light", False):
-                if self.mode_iq_current is None:
-                    # Defensive: maps missing (e.g. the light flag was toggled
-                    # on an existing object). Recompute from the unchanged
-                    # current_dyn -- cheap q_only diag, no (3N,3N).
-                    _, self.mode_iq_current, self.mode_band_current, _, _ = \
-                        self.current_dyn.DiagonalizeSupercell(q_only=True)
-                mode_iq_n = self.mode_iq_current
-                mode_band_n = self.mode_band_current
-            else:
-                pols  = self.current_pols.copy()
+            pols = None if self.current_pols is None else self.current_pols.copy()
+            mode_iq_n = self.__dict__.get("mode_iq_current")
+            mode_band_n = self.__dict__.get("mode_band_current")
             wqn = self.w_q_current.copy()
             polsqn = self.pols_q_current.copy()
-            #w_new, pols = new_dynamical_matrix.DiagonalizeSupercell()#new_super_dyn.DyagDinQ(0)
-            #self.current_w = w_new.copy()
-            #self.current_pols = pols.copy()
 
-
-        # Get the dynq matrix in the correct format for the julia call
-        t1 = time.time()
-        nat = self.current_dyn.structure.N_atoms
-        nq = len(self.current_dyn.q_tot)
-        dynq = np.zeros((3*nat, 3*nat, nq), dtype = np.complex128, order = "F")
-        for i in range(len(new_dynamical_matrix.q_tot)):
-            dynq[:, :, i] = new_dynamical_matrix.dynmats[i]
-        t2 = time.time()
-        if timer:
-            timer.add_timer("Prepare dynq for julia", t2-t1)
 
         # Get the forces [Ry/A] and energies [Ry]
-        self.sscha_forces_qspace = - julia.Main.multiply_matrix_vector_fourier(
-                dynq,
-                u_disp_fourier_new * CC.Units.A_TO_BOHR,
-                )  / CC.Units.BOHR_TO_ANGSTROM
+        t1 = time.time()
+        self.sscha_forces_qspace = self._sscha_forces_qspace(
+            new_dynamical_matrix, u_disp_fourier_new)
 
+        # E = -f.u / 2 (the Ry/A and A units of f and u cancel)
         self.sscha_energies[:] = -julia.Main.multiply_vector_vector_fourier(
-                self.sscha_forces_qspace / CC.Units.A_TO_BOHR,
-                u_disp_fourier_new * CC.Units.A_TO_BOHR
-                ) * 0.5
+                self.sscha_forces_qspace, u_disp_fourier_new) * 0.5
 
         # Go back to real space and convert in Ry/Angstrom
         # self.sscha_forces = julia.Main.vector_q2r(
@@ -1963,31 +1952,13 @@ Error, the following stress files are missing from the ensemble:
         #super_dyn = self.dyn_0.GenerateSupercellDyn(self.supercell)
 
         w_original = self.w_0.copy()
-        if not self.__dict__.get("qspace_light", False):
-            pols_original = self.pols_0.copy()
 
         # Exclude translations
         if not self.ignore_small_w:
-            if self.__dict__.get("qspace_light", False):
-                if super_struct0.one_dim_axis is not None:
-                    # 1D/molecular system: get_asr_modes has a rotational
-                    # branch (one_dim_axis) that the Gamma-block helper does
-                    # not reproduce. Fall back to the legacy full-pols path
-                    # with a TRANSIENT (3N,3N) materialization (freed on
-                    # return) -- correctness over memory for this rare case.
-                    trans_original = super_struct0.get_asr_modes(
-                        self.dyn_0.DiagonalizeSupercell(return_qmodes=True)[1])
-                else:
-                    if self.mode_iq_0 is None:
-                        # Defensive (light flag toggled on an existing
-                        # object): recompute dyn_0's maps once (cheap q_only).
-                        _, self.mode_iq_0, self.mode_band_0, _, _ = \
-                            self.dyn_0.DiagonalizeSupercell(q_only=True)
-                    trans_original = self._get_asr_modes_gamma(
-                        self.pols_q_0, self.mode_iq_0, self.mode_band_0, self.dyn_0)
-            else:
-                trans_original = super_struct0.get_asr_modes(pols_original)
-            # trans_original = CC.Methods.get_translations(pols_original, super_struct0.get_masses_array())
+            trans_original = self._get_asr_modes(
+                super_struct0, self.dyn_0, self.pols_0,
+                self.__dict__.get("pols_q_0"), self.__dict__.get("mode_iq_0"),
+                self.__dict__.get("mode_band_0"))
         else:
             trans_original = np.abs(w_original) < CC.Phonons.__EPSILON_W__
 
@@ -2004,18 +1975,9 @@ Error, the following stress files are missing from the ensemble:
 
 
         if not self.ignore_small_w:
-            if self.__dict__.get("qspace_light", False):
-                if super_structure.one_dim_axis is not None:
-                    # 1D/molecular fallback: legacy full-pols path, transient
-                    # (3N,3N), see the trans_original branch above.
-                    trans_mask = super_structure.get_asr_modes(
-                        new_dynamical_matrix.DiagonalizeSupercell(return_qmodes=True)[1])
-                else:
-                    trans_mask = self._get_asr_modes_gamma(
-                        polsqn, mode_iq_n, mode_band_n, new_dynamical_matrix)
-            else:
-                trans_mask = super_structure.get_asr_modes(pols)
-            # trans_mask = CC.Methods.get_translations(pols, super_structure.get_masses_array())
+            trans_mask = self._get_asr_modes(
+                super_structure, new_dynamical_matrix, pols, polsqn,
+                mode_iq_n, mode_band_n)
         else:
             trans_mask = np.abs(w_new) < CC.Phonons.__EPSILON_W__
 
@@ -2087,19 +2049,15 @@ DETAILS OF ERROR:
             timer.add_timer("get upsilon fourier", t2-t1)
 
         # Get the <u | Y | u> in Fourier space
-        v_new  = julia.Main.multiply_matrix_vector_fourier(
-            Y_qspace_new,
-            u_disp_fourier_new)
-        v_old  = julia.Main.multiply_matrix_vector_fourier(
-            Y_qspace_old,
-            u_disp_fourier_old)
-
-        uYu_new = julia.Main.multiply_vector_vector_fourier(
-            u_disp_fourier_new * CC.Units.A_TO_BOHR,
-            v_new * CC.Units.A_TO_BOHR)
-        uYu_old = julia.Main.multiply_vector_vector_fourier(
-            u_disp_fourier_old * CC.Units.A_TO_BOHR,
-            v_old * CC.Units.A_TO_BOHR)
+        # <u|Y|u> in bohr^2: the unit factor is applied to the scalar per
+        # configuration, not to (N, 3 nat, n_q) copies of u and Y u, and only
+        # one Y u product is alive at a time.
+        def get_uYu(Y_qspace, u_disps_qspace):
+            v = julia.Main.multiply_matrix_vector_fourier(Y_qspace, u_disps_qspace)
+            return julia.Main.multiply_vector_vector_fourier(u_disps_qspace, v) \
+                * CC.Units.A_TO_BOHR**2
+        uYu_new = get_uYu(Y_qspace_new, u_disp_fourier_new)
+        uYu_old = get_uYu(Y_qspace_old, u_disp_fourier_old)
         t3 = time.time()
         if timer:
             timer.add_timer("get uYu", t3-t2)
@@ -2134,7 +2092,6 @@ DETAILS OF ERROR:
         #print( "Time elapsed to update weights the sscha energies, forces and displacements:", t1 - t3, "s")
         else:
             self.current_dyn = new_dynamical_matrix.Copy()
-        self.__dict__["_last_weight_update_fourier"] = True
 
 
 
@@ -2160,16 +2117,13 @@ DETAILS OF ERROR:
                 Since it is the most time consuming part, it can be safely avoided.
         """
 
-        if getattr(self, "qspace_light", False):
+        if self._is_qspace_light():
             raise RuntimeError(
                 "This ensemble was built with qspace_light=True: the "
                 "real-space update_weights needs the (3N,3N) supercell "
                 "polarization vectors, which light mode never materializes. "
                 "Use update_weights_fourier instead, or construct the "
                 "ensemble with qspace_light=False.")
-
-        # Dirty until the update completes (see update_weights_fourier).
-        self.__dict__["_last_weight_update_fourier"] = False
 
         self.current_T = newT
 
@@ -2346,7 +2300,13 @@ DETAILS OF ERROR:
         #print( "Time elapsed to update weights the sscha energies, forces and displacements:", t1 - t3, "s")
         else:
             self.current_dyn = new_dynamical_matrix.Copy()
-        self.__dict__["_last_weight_update_fourier"] = False
+
+        # Keep the Fourier caches coherent with the new dynamical matrix
+        # (they used to keep describing the generating one). Cheap, see
+        # refresh_qspace_caches. Not possible after a change of cell, where
+        # the Fourier geometry no longer applies.
+        if self._fourier_caches_refreshable():
+            self.refresh_qspace_caches()
 
 
         if __DEBUG_RHO__:
@@ -2554,7 +2514,7 @@ DETAILS OF ERROR:
                 The free energy in the current dynamical matrix and at the ensemble temperature
         """
 
-        if self.__dict__.get("qspace_light", False):
+        if self._is_qspace_light():
             raise RuntimeError(
                 "This ensemble was built with qspace_light=True: current_pols "
                 "was deliberately never allocated, so the harmonic free energy "
@@ -4220,7 +4180,7 @@ Error while loading the julia module.
                 The dynamical matrix of the free energy hessian in (Ry/bohr^2)
         """
 
-        if self.__dict__.get("qspace_light", False):
+        if self._is_qspace_light():
             raise RuntimeError(
                 "This ensemble was built with qspace_light=True. This routine "
                 "diagonalizes the supercell itself, materializing the dense "
