@@ -10,14 +10,9 @@ import os, sys
 import pytest
 
 
-def test_gold(use_julia=True, verbose=False):
+def test_gold(input_dir, use_julia=True, verbose=False):
     supercell=(2,2,2)
-    
-    # Change directory to the current script
-    total_path = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(total_path)
-    
-    cif_file="../test_release/Au_mp-81_primitive.cif"
+    cif_file = os.path.join(input_dir, "../test_release/Au_mp-81_primitive.cif")
     temperature = 300
 
     # Load the structure
@@ -57,9 +52,10 @@ def test_gold(use_julia=True, verbose=False):
         relax.minim.dyn.save_qe("final_dyn")
 
 if __name__ == "__main__":
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
     use_julia=True
     if len(sys.argv) > 1:
         if sys.argv[1].lower() != "julia":
             use_julia=False
                 
-    test_gold(verbose=True, use_julia=use_julia)
+    test_gold(os.getcwd(), verbose=True, use_julia=use_julia)

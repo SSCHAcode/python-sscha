@@ -6,14 +6,11 @@ import ase, ase.calculators, ase.calculators.emt
 import sys, os
 
 
-def test_1d_asr_relax(verbose=False):
-    # Set the current working directory
-    total_path = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(total_path)
+def test_1d_asr_relax(input_dir, verbose=False):
 
 
     # Load the dynamical matrix
-    dyn = CC.Phonons.Phonons("1ddyn_asr")
+    dyn = CC.Phonons.Phonons(os.path.join(input_dir, "1ddyn_asr"))
 
     # Impose it is a 1D system
     dyn.structure.one_dim_axis = 2
@@ -56,4 +53,5 @@ def test_1d_asr_relax(verbose=False):
 
 
 if __name__ == "__main__":
-    test_1d_asr_relax(verbose=True)
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    test_1d_asr_relax(os.getcwd(), verbose=True)

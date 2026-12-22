@@ -23,6 +23,13 @@ else:
     pytest_plugins = []
 
 
+@pytest.fixture
+def input_dir(request, tmp_path, monkeypatch):
+    """Return the test's input directory and isolate relative output files."""
+    monkeypatch.chdir(tmp_path)
+    return os.path.dirname(str(request.fspath))
+
+
 @pytest.fixture(scope='session')
 def filepath_tests():
     """Return the absolute filepath of the `tests` folder.

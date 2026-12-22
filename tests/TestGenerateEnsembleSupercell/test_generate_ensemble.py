@@ -9,10 +9,7 @@ import cellconstructor.Phonons
 
 import sscha, sscha.Ensemble
 
-def test_generate_ensemble_sup():
-    total_path = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(total_path)
-
+def test_generate_ensemble_sup(input_dir):
     T = 0
     NQIRR = 3
     SUPERCELL = (2,1,2)
@@ -22,7 +19,7 @@ def test_generate_ensemble_sup():
     POPULATION = 1
 
     # Load the dynamical matrix
-    dyn = CC.Phonons.Phonons("dyn", NQIRR)
+    dyn = CC.Phonons.Phonons(os.path.join(input_dir, "dyn"), NQIRR)
 
     # Generate the ensemble
     ens = sscha.Ensemble.Ensemble(dyn, T, SUPERCELL)
@@ -35,4 +32,5 @@ def test_generate_ensemble_sup():
     shutil.rmtree(DATA_DIR, ignore_errors= True)
 
 if __name__ == "__main__":
-    test_generate_ensemble_sup()
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    test_generate_ensemble_sup(os.getcwd())
