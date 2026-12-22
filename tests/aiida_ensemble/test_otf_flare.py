@@ -5,6 +5,8 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.lj import LennardJones
 
+pytest.importorskip("flare", reason="FLARE is required for these tests")
+
 from flare.atoms import FLARE_Atoms
 from flare.bffs.sgp.calculator import SGP_Calculator
 from .get_sgp import get_sgp_calc, get_random_atoms, get_empty_sgp
