@@ -15,11 +15,8 @@ This test makes a simple relaxation of the sample ensemble
 provided within this distribution
 """
 
-def test_gradient_comparison(verbose = False):
-    total_path = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(total_path)
-
-    DATA_PATH = "../../Examples/ensemble_data_test/"
+def test_gradient_comparison(input_dir, verbose = False):
+    DATA_PATH = os.path.join(input_dir, "../../Examples/ensemble_data_test/")
 
     dyn_start = CC.Phonons.Phonons(os.path.join(DATA_PATH, "dyn"))
 
@@ -41,10 +38,11 @@ def test_gradient_comparison(verbose = False):
         def compare_gradients(self, dyn_grad, struct_grad):
             ka = self.ka
             
-            if not os.path.exists("grad_{}.dat".format(ka)):
+            reference = os.path.join(input_dir, "grad_{}.dat".format(ka))
+            if not os.path.exists(reference):
                 np.savetxt("grad_{}.dat".format(ka), np.real(dyn_grad[0,:,:]))
             else:
-                correct_grad = np.loadtxt("grad_{}.dat".format(ka))
+                correct_grad = np.loadtxt(reference)
                 diff = np.max(np.abs(dyn_grad - correct_grad))
                 print("KA = {} | difference = {}".format(ka, diff))
             self.ka += 1
@@ -58,4 +56,5 @@ def test_gradient_comparison(verbose = False):
     
 
 if __name__ == "__main__":
-    test_gradient_comparison(True)
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    test_gradient_comparison(os.getcwd(), True)

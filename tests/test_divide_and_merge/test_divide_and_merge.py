@@ -8,19 +8,16 @@ import pickle
 import sscha, sscha.Ensemble
 import sys, os
 
-ENS_DIR = "../../Examples/ensemble_data_test"
 N_RANDOM = 4
 T = 0
 __EPS__ = 1e-8
 
-def test_divide_and_merge():
+def test_divide_and_merge(input_dir):
     # Setup the random seed to be able to reproduce the same calculations
     # In different runs
     np.random.seed(0)
-    
-    total_path = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(total_path)
-    
+
+    ENS_DIR = os.path.join(input_dir, "../../Examples/ensemble_data_test")
     # Load the original dynamical matrix
     dyn_start = CC.Phonons.Phonons(os.path.join(ENS_DIR, "dyn"))
     dyn_end = CC.Phonons.Phonons(os.path.join(ENS_DIR, "dyn1_population2"), full_name = True)
@@ -103,7 +100,8 @@ def test_divide_and_merge():
     
 
 if __name__ == "__main__":
-    test_divide_and_merge()
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    test_divide_and_merge(os.getcwd())
     
                                  
                                  

@@ -12,15 +12,12 @@ import sscha.SchaMinimizer
 
 
 MODE_LOCKED = 3
-def test_lock_manyq(verbose=False, use_julia=True):
-    total_path = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(total_path)
-
+def test_lock_manyq(input_dir, verbose=False, use_julia=True):
     # Here we test the lock modes on many q points
 
-    dyn = CC.Phonons.Phonons("data_graphite/dyn_gen_pop1_", 13)
+    dyn = CC.Phonons.Phonons(os.path.join(input_dir, "data_graphite/dyn_gen_pop1_"), 13)
     ens = sscha.Ensemble.Ensemble(dyn, 0, dyn.GetSupercell())
-    ens.load_bin("data_graphite", 1)
+    ens.load_bin(os.path.join(input_dir, "data_graphite"), 1)
 
     # Setup the saving
     IO_freq = sscha.Utilities.IOInfo()
@@ -50,6 +47,7 @@ def test_lock_manyq(verbose=False, use_julia=True):
               custom_function_post = IO_freq.CFP_SaveFrequencies)
 
     minim.finalize()
+    os.makedirs("data_graphite", exist_ok=True)
     minim.dyn.save_qe("data_graphite/final_dyn")
 
     # Check if the third mode frequency is the only one that changed for each q point
@@ -67,7 +65,8 @@ def test_lock_manyq(verbose=False, use_julia=True):
 
 
 if __name__ == "__main__":
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
     use_julia = True
     if len(sys.argv) > 1:
         use_julia = sys.argv[1] == "julia"
-    test_lock_manyq(verbose=True, use_julia=use_julia)
+    test_lock_manyq(os.getcwd(), verbose=True, use_julia=use_julia)

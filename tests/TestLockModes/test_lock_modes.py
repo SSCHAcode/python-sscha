@@ -19,12 +19,9 @@ import cellconstructor.Phonons
 import sscha, sscha.Ensemble, sscha.Utilities
 import sscha.SchaMinimizer
 
-def test_lock_the_modes():
-    total_path = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(total_path)
-
+def test_lock_the_modes(input_dir):
     # Load the starting dynamical matrix
-    dyn = CC.Phonons.Phonons("../../Examples/ensemble_data_test/dyn")
+    dyn = CC.Phonons.Phonons(os.path.join(input_dir, "../../Examples/ensemble_data_test/dyn"))
 
     # Load the ensemble
     N_RAND = 1000
@@ -34,7 +31,7 @@ def test_lock_the_modes():
     MEANINGFUL = 0.001
 
     ens = sscha.Ensemble.Ensemble(dyn, T0)
-    ens.load("../../Examples/ensemble_data_test", POP, N_RAND)
+    ens.load(os.path.join(input_dir, "../../Examples/ensemble_data_test"), POP, N_RAND)
 
     # Setup the constraint on the modes
     N_VIBRONS = 4
@@ -88,5 +85,6 @@ def test_lock_the_modes():
 
 
 if __name__ == "__main__":
-    test_lock_the_modes()
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    test_lock_the_modes(os.getcwd())
     
