@@ -46,6 +46,7 @@ from sscha.Tools import NumpyEncoder
 
 import json
 
+import hashlib
 import difflib
 
 import SCHAModules
@@ -2052,12 +2053,19 @@ DETAILS OF ERROR:
         # <u|Y|u> in bohr^2: the unit factor is applied to the scalar per
         # configuration, not to (N, 3 nat, n_q) copies of u and Y u, and only
         # one Y u product is alive at a time.
-        def get_uYu(Y_qspace, u_disps_qspace):
-            v = julia.Main.multiply_matrix_vector_fourier(Y_qspace, u_disps_qspace)
-            return julia.Main.multiply_vector_vector_fourier(u_disps_qspace, v) \
-                * CC.Units.A_TO_BOHR**2
+        def get_uYu(Y, u):
+            return julia.Main.quadratic_form_fourier(Y, u) * CC.Units.A_TO_BOHR**2
+
         uYu_new = get_uYu(Y_qspace_new, u_disp_fourier_new)
-        uYu_old = get_uYu(Y_qspace_old, u_disp_fourier_old)
+        # Reference arrays are public and mutable (including in-place edits).
+        # Key on their contents, not object identity; store only N real values.
+        key = tuple((a.shape, a.strides, a.dtype.str,
+                     hashlib.sha256(a.ravel(order="K")).digest())
+                    for a in (Y_qspace_old, u_disp_fourier_old))
+        old_key, uYu_old = self.__dict__.get("_reference_uYu", (None, None))
+        if key != old_key:
+            uYu_old = get_uYu(Y_qspace_old, u_disp_fourier_old)
+            self.__dict__["_reference_uYu"] = (key, uYu_old)
         t3 = time.time()
         if timer:
             timer.add_timer("get uYu", t3-t2)
