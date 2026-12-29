@@ -554,12 +554,14 @@ function multiply_matrix_vector_fourier!(
     n_random = size(v_tilde, 1)
     nat3 = size(v_tilde, 2)
 
+    size(u_tilde) == size(v_tilde) && size(Yq) == (nat3, nat3, nq) ||
+        throw(DimensionMismatch("incompatible Fourier matrix/vector shapes"))
     v_tilde .= 0
 
-    for jq in 1:nq
+    @inbounds for jq in 1:nq
         for k in 1:nat3
             for h in 1:nat3
-                for i in 1:n_random
+                @simd for i in 1:n_random
                     v_tilde[i, k, jq] += Yq[k, h, jq] *  u_tilde[i, h, jq]
                 end
             end
@@ -572,55 +574,17 @@ function multiply_matrix_vector_fourier(
 ) :: Array{Complex{T}, 3} where {T <: AbstractFloat}
     n_random = size(u_tilde, 1)
 
-    v_tilde = zeros(Complex{T}, size(u_tilde))
+    v_tilde = similar(u_tilde)
     multiply_matrix_vector_fourier!(v_tilde, Yq, u_tilde)
     return v_tilde
 end
 
 
-# @doc raw"""
-#     get_uYu_fourier(
-#         u_tilde :: Array{Complex{T}, 3},
-#         Yq :: Array{Complex{T}, 3}
-#     ) :: Vector{T} where {T <: AbstractFloat}
-# 
-# Compute the factor 
-# 
-# $$
-# \left< u | Y | u \right>
-# $$
-# 
-# ## Parameters
-# 
-# - u_tilde :: Array{Complex{T}, 3} (3*nat, nq, n_random)
-#     The Fourier transform of the u vector
-# - Yq :: Array{Complex{T}, 3} (3*nat, 3*nat, nq)
-#     The Fourier transform of the Y matrix
-# 
-# ## Returns
-# 
-# - uYu :: Array{T, 1} (n_random)
-#     The factor
-# """
-# function get_uYu_fourier(
-#     u_tilde :: Array{Complex{T}, 3},
-#     Yq :: Array{Complex{T}, 3}
-# ) :: Vector{T} where {T <: AbstractFloat}
-#     v_tilde = multiply_matrix_vector_fourier(Yq, u_tilde)
-# 
-#     n_random = size(u_tilde, 3)
-#     nq = size(u_tilde, 2)
-#     uYu = zeros(T, n_random)
-# 
-#     for i in 1:n_random
-#         for jq in 1:nq
-#             @views uYu[i] += real(u_tilde[:, jq, i]' * v_tilde[:, jq, i])
-#         end
-#     end
-#     return uYu
-# end
-#     
-    
+# Keep the intermediate Y*u inside Julia instead of crossing the Python bridge
+# twice with an entire (n_configs, 3nat, nq) complex array.
+quadratic_form_fourier(Yq, u) =
+    multiply_vector_vector_fourier(u, multiply_matrix_vector_fourier(Yq, u))
+
 function multiply_vector_vector_fourier!(
         result :: Vector{T},
         vector1 :: Array{Complex{T}, 3},

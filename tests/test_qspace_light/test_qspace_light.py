@@ -340,3 +340,48 @@ def test_fourier_update_rejects_reordered_q_and_changed_cell():
     # The unmodified dyn still works after the failed attempts
     ens.update_weights_fourier(_reordered_dyn(dyn, 1.1), T)
     assert np.all(np.isfinite(ens.rho))
+
+
+@needs_julia
+def test_reference_quadratic_on_complex_q_pairs(tmp_path):
+    """Each u(q) is complex; a conjugate transpose in Y*u is not a transpose."""
+    dyn = _get_dyn((3, 3, 3))
+    ens = sscha.Ensemble.Ensemble(dyn, 300.0)
+    ens.generate(8)
+    ens.save_bin(str(tmp_path))
+    target = dyn.Copy()
+    target.structure.coords[-1, 0] += 0.01
+    for matrix in target.dynmats:
+        matrix *= 1.03
+    main = sscha.Ensemble.julia.Main
+    u = ens.u_disps_original_qspace
+    Y = main.get_upsilon_fourier(ens.w_q_0, ens.pols_q_0,
+                                 dyn.structure.get_masses_array(), ens.T0)
+    # q_opposite_index is 1-based for the Julia kernels.
+    pairs = np.asarray(ens.q_opposite_index) != np.arange(1, 28)
+    assert pairs.sum() == 26
+    assert np.abs(u[:, :, pairs].imag).max() > 1e-6
+    assert np.abs(Y[:, :, pairs].imag).max() > 1e-6
+    expected = np.einsum("nkq,khq,nhq->n", u.conj(), Y, u).real
+    np.testing.assert_allclose(main.quadratic_form_fourier(Y, u), expected,
+                               rtol=2e-13, atol=1e-12)
+
+    # Constant reference, then different data with the *same* shape, then a
+    # changed sampling temperature. Compare warm vs fresh, uncached evaluation.
+    for change in ("original", "repeat", "coordinates", "temperature",
+                   "regenerate", "reload", "subset"):
+        if change == "coordinates":
+            u[0] *= 1.1  # in-place, preserving conjugate partners
+        elif change == "temperature":
+            ens.T0 += 10.0
+        elif change == "regenerate":
+            ens.generate(8)
+        elif change == "reload":
+            ens.load_bin(str(tmp_path), avoid_loading_dyn=True)
+        elif change == "subset":
+            ens = ens.split(np.arange(ens.N) % 2 == 0)
+        ens.update_weights_fourier(target, 310.0)
+        warm = ens.rho.copy()
+        ens.__dict__.pop("_reference_uYu")
+        ens.update_weights_fourier(target, 310.0)
+        np.testing.assert_array_equal(ens.rho, warm)
